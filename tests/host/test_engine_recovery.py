@@ -6,6 +6,7 @@ from test_diagd_routes import Car
 class EngineReadCar(Car):
     def __init__(self):
         self.fail_session = None
+        self.fail_tester = None
         super().__init__({0xfa:{0x12,0x40},0xf7:{0x12,0x40},0xf4:{0x40}})
     def serve(self,c):
         try:
@@ -17,7 +18,7 @@ class EngineReadCar(Car):
             while True:
                 r=self.frame(c); ecu,q=r[13],r[14:]
                 self.log.append((tester,ecu,q.hex()))
-                if generation==self.fail_session and ecu==0x12 and q[:2]==b'\x2c\x10':
+                if (generation==self.fail_session or tester==self.fail_tester) and ecu==0x12 and q[:2]==b'\x2c\x10':
                     c.sendall(bytes([0,14,2,0xdb,0,0,6,tester,0,0x50,0x0f,0,4,0x0c]))
                     continue
                 here=self.reach.get(tester,())
