@@ -69,6 +69,10 @@ With `-1`, `nrc` is the reason and the bytes a text for the log:
 | `CICFW_DIAGC_LOST` | the connection to the car ended during the request; the next one opens it again |
 | `CICFW_DIAGC_OPEN` + 1, 2, 3 | no connection: failed, network off, registry not ready |
 
+### Build51 Recovery Test 1 (unofficial)
+
+Repeated MOST errors or timeouts in engine data reads are counted separately from identification and unrelated ECU responses. After at least two failures spanning at least 2.5 seconds, a recovery closes the sessions at a job boundary and leaves the original startup logic to reopen them, no more than once per 12 seconds. No ECU commands are replayed. The bounded log is exported under CFWLOGS/cfwdiagd/.
+
 ## Which control units answer
 
 Measured on an E90 (2009, N57 engine, CIC HIGH).

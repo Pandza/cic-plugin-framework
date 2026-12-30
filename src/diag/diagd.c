@@ -16,6 +16,9 @@
 #include <string.h>
 #include <sys/time.h>
 #include <time.h>
+#ifdef __QNXNTO__
+#include <sys/stat.h>
+#endif
 
 #define MAX_CLIENTS 12
 #define MAX_JOBS    MAX_CLIENTS /* a client has one request at a time */
@@ -45,6 +48,12 @@
 #endif
 /* F7 is what apps with their own session use; FA reaches the same ECUs. */
 #define SERVICE_TESTER 0xfau
+/* Build51 recovery test: only explicit engine-data read failures; successful identification
+ * and unrelated ECU responses must not hide a broken telemetry path. */
+#define ENGINE_DATA_FAILURES 2u
+#define ENGINE_DATA_MIN_MS  2500u
+#define ENGINE_DATA_WINDOW  30000u
+#define ENGINE_REOPEN_GAP   12000u
 
 typedef struct {
     int result;
@@ -163,6 +172,89 @@ static CicFwMoip second;            /* session of routes.other */
 static unsigned char via[256];      /* session that reaches each ECU: 0 not known, 1 main, 2 second */
 
 static int is_engine(unsigned target) { return target == 0x12u || target == 0x13u; }
+
+typedef struct { unsigned count; cicfw_u32 since, last; } EngineFailures;
+static EngineFailures engine_fail[2];
+static int engine_reset_pending, engine_reopened;
+static cicfw_u32 engine_last_reopen;
+
+/* Bounded diagnostics, in the existing USB log export layout. Only worker writes. */
+static void recovery_log(const char *format, ...)
+{
+    va_list args;
+#ifdef __QNXNTO__
+    const char *dir = "/mnt/hbdebug/cicfw/logs/cfwdiagd";
+    const char *path = "/mnt/hbdebug/cicfw/logs/cfwdiagd/plugin.log";
+    const char *old = "/mnt/hbdebug/cicfw/logs/cfwdiagd/plugin.log.1";
+    struct stat st;
+    FILE *f;
+    (void)mkdir(dir, 0775);
+    if (!stat(path, &st) && st.st_size >= 65536) {
+        if (rename(path, old)) return;
+    }
+    f = fopen(path, "a");
+    if (!f) return;
+    fprintf(f, "%lu ", (unsigned long)time(0));
+    va_start(args, format);
+    vfprintf(f, format, args);
+    va_end(args);
+    fputc('\n', f);
+    fclose(f);
+#else
+    va_start(args, format);
+    vfprintf(stderr, format, args);
+    va_end(args);
+    fputc('\n', stderr);
+#endif
+}
+
+static int engine_data_read(unsigned target, const unsigned char *req, unsigned n)
+{
+    return is_engine(target) && !cf_ident(req, n) &&
+        ((n == 2u && req[0] == 0x21u) ||
+         (n >= 3u && req[0] == 0x22u) ||
+         (n >= 4u && req[0] == 0x2cu && req[1] == 0x10u));
+}
+
+static void engine_data_result(unsigned target, const unsigned char *req, unsigned n, const Answer *a)
+{
+    EngineFailures *e;
+    cicfw_u32 now;
+    if (!engine_data_read(target, req, n)) return;
+    e = &engine_fail[target - 0x12u];
+    if (!a->result) {
+        if (e->count) recovery_log("engine read resumed ecu=%02X service=%02X after %u failure(s)", target, req[0], e->count);
+        e->count = 0;
+        return;
+    }
+    if (a->result != 2 && !(a->result == -1 && a->nrc == CICFW_DIAGC_MOST)) return;
+    now = cicfw_clock_ms();
+    if (!e->count || now - e->last > ENGINE_DATA_WINDOW) {
+        e->since = now;
+        e->count = 0;
+    }
+    e->last = now;
+    if (e->count < 100u) ++e->count;
+    recovery_log("engine read failure ecu=%02X service=%02X rc=%d reason=%02X count=%u detail=%.*s",
+                 target, req[0], a->result, a->nrc, e->count,
+                 a->result == -1 ? (int)a->size : 0, (const char *)a->bytes);
+    if (e->count >= ENGINE_DATA_FAILURES && now - e->since >= ENGINE_DATA_MIN_MS &&
+        (!engine_reopened || now - engine_last_reopen >= ENGINE_REOPEN_GAP)) engine_reset_pending = 1;
+}
+
+/* At a job boundary only. No ECU reset, no extra writes, no replay of failed requests. */
+static void engine_recover(CicFwMoip *m)
+{
+    if (!engine_reset_pending) return;
+    engine_reset_pending = 0;
+    engine_reopened = 1;
+    engine_last_reopen = cicfw_clock_ms();
+    recovery_log("RECOVERY TEST 1 reopening MOIP after engine data failures tester=%02X", m->tester);
+    cicfw_moip_close(m);
+    cicfw_moip_close(&second);
+    memset(engine_fail, 0, sizeof engine_fail);
+    /* The existing ready() reopens using the known route; all normal controls remain in place. */
+}
 
 static void failed(Answer *a, unsigned reason, const char *format, ...)
 {
@@ -349,6 +441,7 @@ static void run(CicFwMoip *m, const Job *j, Answer *a)
     unsigned at, target = j->key[0];
     a->result = -1;
     a->nrc = a->size = 0;
+    engine_recover(m);
     if (j->all) {
         if (ready(m, a)) run_all(m, j, a);
         return;
@@ -375,7 +468,7 @@ static void run(CicFwMoip *m, const Job *j, Answer *a)
             return;
         }
         a->result = settle(use, target, req, j->key[at], j->timeout, a, &f);
-        if (a->result) break;
+        if (a->result) { engine_data_result(target, req, j->key[at], a); break; }
         if (defines(req)) owner[target] = 0;
         a->result = exchange(use, target, req, j->key[at], j->timeout, a, &f);
         /* Never heard through the tester of the engine: ask through the other one. A clear is sent once. */
@@ -384,6 +477,7 @@ static void run(CicFwMoip *m, const Job *j, Answer *a)
             a->result = exchange(use, target, req, j->key[at], j->timeout, a, &f);
             if (a->result == 0 || a->result == 1) via[target] = 2;
         } else if (use == m && (a->result == 0 || a->result == 1)) via[target] = 1;
+        engine_data_result(target, req, j->key[at], a);
         /* Refused or only cleared: what the block has may be from somebody else. */
         if (defines(req) && !a->result && !clears_block(req, j->key[at])) owner[target] = j->client;
         if (a->result == 1 && clears_block(req, j->key[at]) && at + 1u + j->key[at] < j->size) continue;
@@ -447,6 +541,7 @@ static void *worker(void *arg)
     (void)arg;
     memset(&m, 0, sizeof m);
     m.sock = second.sock = -1;
+    recovery_log("CFW 0.12.4 Build51 Recovery Test 1 started");
     ended.any = ended.front = ended.back = used - 1000u;
     pthread_mutex_lock(&mx);
     for (;;) {
